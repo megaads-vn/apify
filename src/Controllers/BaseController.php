@@ -358,9 +358,97 @@ class BaseController extends DynamicController
     protected function buildEmbedQuery($query, $embeds)
     {
         if ($embeds != null && count($embeds) > 0) {
-            $query = $query->with($embeds);
+            $model = $query instanceof \Illuminate\Database\Eloquent\Model ? $query : $query->getModel();
+            $allowedEmbeds = [];
+            foreach ($embeds as $key => $value) {
+                // decorEmbed() yields either [index => name] or [name => closure].
+                $name = is_string($key) ? $key : $value;
+                if (!self::isEmbedAllowed($model, $name)) {
+                    continue;
+                }
+                if (is_string($key)) {
+                    $allowedEmbeds[$key] = $value;
+                } else {
+                    $allowedEmbeds[] = $value;
+                }
+            }
+            if (count($allowedEmbeds) > 0) {
+                $query = $query->with($allowedEmbeds);
+            }
         }
         return $query;
+    }
+
+    /**
+     * Whether an embed name (optionally nested: "author.posts") only walks through
+     * real Eloquent relations of the model.
+     *
+     * Eloquent resolves an eager-load name by calling it as a method on the model,
+     * and unknown methods are forwarded to the query builder. Without this check
+     * embeds=truncate runs TRUNCATE on the table and embeds=save inserts a row,
+     * with nothing more than the "read" permission.
+     */
+    public static function isEmbedAllowed($model, $embed)
+    {
+        if (!is_string($embed)
+            || !preg_match('/^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/', $embed)) {
+            return false;
+        }
+        $current = $model;
+        foreach (explode('.', $embed) as $segment) {
+            $relation = self::resolveEmbedRelation($current, $segment);
+            if ($relation === null) {
+                return false;
+            }
+            $current = $relation->getRelated();
+        }
+        return true;
+    }
+
+    /**
+     * Return the Relation behind $name on $model, or null when $name is not a
+     * relation method the application declared itself.
+     */
+    protected static function resolveEmbedRelation($model, $name)
+    {
+        $relationClass = 'Illuminate\Database\Eloquent\Relations\Relation';
+        // Must be a real method: anything else goes through Model::__call() to the
+        // query builder (truncate, delete, update, ...).
+        if (!method_exists($model, $name)) {
+            return null;
+        }
+        $method = new \ReflectionMethod($model, $name);
+        if (!$method->isPublic() || $method->isStatic() || $method->getNumberOfRequiredParameters() > 0) {
+            return null;
+        }
+        // Methods shipped by the framework's database package (save, touch, push,
+        // refresh, SoftDeletes::restore, ...) or by BaseModel are never relations.
+        $file = $method->getFileName();
+        $modelReflection = new \ReflectionClass('Illuminate\Database\Eloquent\Model');
+        $frameworkDir = dirname(dirname($modelReflection->getFileName())) . DIRECTORY_SEPARATOR;
+        if (!$file || strpos($file, $frameworkDir) === 0
+            || $method->getDeclaringClass()->getName() === 'Megaads\Apify\Models\BaseModel') {
+            return null;
+        }
+        // A declared return type that is not a Relation rules the method out
+        // without having to call it.
+        if (method_exists($method, 'getReturnType')) {
+            $returnType = $method->getReturnType();
+            if ($returnType instanceof \ReflectionNamedType && $returnType->getName() !== 'mixed'
+                && ($returnType->isBuiltin() || !is_a($returnType->getName(), $relationClass, true))) {
+                return null;
+            }
+        }
+        try {
+            $relation = \Illuminate\Database\Eloquent\Relations\Relation::noConstraints(function () use ($model, $name) {
+                return $model->newInstance()->$name();
+            });
+        } catch (\Exception $e) {
+            return null;
+        } catch (\Throwable $e) {
+            return null;
+        }
+        return $relation instanceof $relationClass ? $relation : null;
     }
 
     /**
